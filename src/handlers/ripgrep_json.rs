@@ -5,11 +5,14 @@
 use std::borrow::Cow;
 
 use crate::handlers::grep;
+use base64::prelude::{Engine, BASE64_STANDARD};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub fn parse_line(line: &str) -> Option<grep::GrepLine<'_>> {
-    let ripgrep_line: Option<RipGrepLine> = serde_json::from_str(line).ok();
+    let ripgrep_line: Option<RipGrepLine> = serde_json::from_str(line)
+        .ok()
+        .or_else(|| parse_line_with_invalid_utf8(line));
     match ripgrep_line {
         Some(ripgrep_line) => {
             // A real line of rg --json output, i.e. either of type "match" or
@@ -61,6 +64,38 @@ pub fn parse_line(line: &str) -> Option<grep::GrepLine<'_>> {
                 }
             }
         }
+    }
+}
+
+/// ripgrep writes a path, line or match that is not valid UTF-8 as {"bytes": <base64>} instead of
+/// {"text": <string>}. Replace the invalid bytes with U+FFFD, as for all other input of delta.
+fn parse_line_with_invalid_utf8(line: &str) -> Option<RipGrepLine> {
+    let mut value: Value = serde_json::from_str(line).ok()?;
+    let data = value.get_mut("data")?;
+    let code = data.get("lines").and_then(decode_bytes);
+    for submatch in data.get_mut("submatches")?.as_array_mut()? {
+        if let Some(code) = &code {
+            // The offsets are into the bytes of the line, and U+FFFD is longer than what it replaces.
+            for key in ["start", "end"] {
+                let offset = submatch.get_mut(key)?;
+                let before = code.get(..offset.as_u64()? as usize)?;
+                *offset = String::from_utf8_lossy(before).len().into();
+            }
+        }
+        replace_bytes_with_text(submatch.get_mut("match")?);
+    }
+    replace_bytes_with_text(data.get_mut("path")?);
+    replace_bytes_with_text(data.get_mut("lines")?);
+    serde_json::from_value(value).ok()
+}
+
+fn decode_bytes(value: &Value) -> Option<Vec<u8>> {
+    BASE64_STANDARD.decode(value.get("bytes")?.as_str()?).ok()
+}
+
+fn replace_bytes_with_text(value: &mut Value) {
+    if let Some(bytes) = decode_bytes(value) {
+        *value = json!({ "text": String::from_utf8_lossy(&bytes) });
     }
 }
 
@@ -276,5 +311,42 @@ mod tests {
         DeltaTest::with_args(&[])
             .with_input(data)
             .expect_contains("━");
+    }
+
+    #[test]
+    fn test_rg_json_line_with_invalid_utf8() {
+        // Output of `rg --json -C1 foo` on a Latin-1 file containing "caf\xe9\nna\xefve foo\n".
+        let data = r#"{"type":"begin","data":{"path":{"text":"a.txt"}}}
+{"type":"context","data":{"path":{"text":"a.txt"},"lines":{"bytes":"Y2Fm6Qo="},"line_number":1,"absolute_offset":0,"submatches":[]}}
+{"type":"match","data":{"path":{"text":"a.txt"},"lines":{"bytes":"bmHvdmUgZm9vCg=="},"line_number":2,"absolute_offset":5,"submatches":[{"match":{"text":"foo"},"start":6,"end":9}]}}"#;
+        let result = DeltaTest::with_args(&[]).explain_ansi().with_input(data);
+        assert_snapshot!(result.output, @r#"
+        (purple)a.txt(normal) 
+        (green)1(normal)-(231)caf�(normal)
+        (green)2(normal):(231)na�ve (normal 28)foo(normal)
+        "#);
+    }
+
+    #[test]
+    fn test_rg_json_path_and_match_with_invalid_utf8() {
+        // Output of `rg --json 'caf(?-u:\xe9)'` with a Latin-1 file name
+        let line = r#"{"type":"match","data":{"path":{"bytes":"Y2Fm6S50eHQ="},"lines":{"bytes":"6SBjYWbpCg=="},"line_number":1,"absolute_offset":0,"submatches":[{"match":{"bytes":"Y2Fm6Q=="},"start":2,"end":6}]}}"#;
+        let grep_line = parse_line(line).unwrap();
+        assert_eq!(grep_line.path, "caf\u{fffd}.txt");
+        assert_eq!(grep_line.code, "\u{fffd} caf\u{fffd}\n");
+        let submatches = grep_line.submatches.unwrap();
+        assert_eq!(submatches, [(4, 10)]);
+        assert_eq!(&grep_line.code[4..10], "caf\u{fffd}");
+    }
+
+    #[test]
+    fn test_other_json_is_not_parsed() {
+        for line in [
+            r#"{"data":"x"}"#,
+            r#"{"data":{"submatches":[1],"path":2,"lines":{"bytes":"?"}}}"#,
+            r#"{"type":"match","data":{"submatches":[{"match":{"text":"a"},"start":9,"end":9}],"path":{"text":"a"},"lines":{"bytes":"YQo="},"line_number":1,"absolute_offset":0}}"#,
+        ] {
+            assert!(parse_line(line).is_none(), "{}", line);
+        }
     }
 }
